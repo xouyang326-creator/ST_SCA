@@ -1,0 +1,539 @@
+双目 YOLO-Pose（COCO17）到 Structural Triangulation 3D 复现流程
+================================================================
+
+一、当前流程概况
+----------------
+
+目标数据流：
+
+    左右相机合成视频
+        -> 切分左右画面
+        -> YOLO-Pose 提取两路 COCO17 关键点
+        -> 把视频左右画面映射到正确的标定 camera0/camera1
+        -> 使用双目标定构造投影矩阵
+        -> 加载人工实测的 16 条 COCO17 骨长
+        -> Structural Triangulation（ST）
+        -> pose3d.npy，形状为 (帧数, 17, 3)
+        -> 保存对应的原始/关键点叠加 2D 帧
+        -> 逐帧查看竖直显示的 3D 骨架
+
+本次复现使用的数据：
+
+    640x480 双目合成视频：
+        data/640x480/视频_20s-40s.mp4
+
+    单路画面分辨率：
+        640 x 480
+
+    合成视频分辨率：
+        1280 x 480
+
+    标定文件：
+        data/640x480/stereo_calibration_640x480.yaml
+
+    人工实测骨长：
+        data/bone_lengths/coco17/my_measured_bone_lengths_cm.npy
+
+重要结论：
+
+    合成视频左半屏实际对应标定 camera1。
+    合成视频右半屏实际对应标定 camera0。
+
+因此进行骨长估计或 3D 计算时必须交换相机维度：
+
+    video view 1（右半屏） -> calibration camera0
+    video view 0（左半屏） -> calibration camera1
+
+对应命令参数：
+
+    --swap-cameras
+
+
+二、进入项目和激活环境
+----------------------
+
+    cd /home/robo/Code/structural-triangulation
+    conda activate structural
+
+检查 Python：
+
+    which python
+    python --version
+
+需要的主要依赖：
+
+    pip install -r requirements.txt
+
+若缺少 YOLO-Pose：
+
+    pip install ultralytics opencv-python
+
+验证：
+
+    python -c "from ultralytics import YOLO; import cv2; print('OK')"
+
+
+三、检查输入视频
+----------------
+
+    ffprobe -v error \
+      -select_streams v:0 \
+      -show_entries stream=width,height,r_frame_rate,nb_frames,duration \
+      -of default=noprint_wrappers=1 \
+      "data/640x480/视频_20s-40s.mp4"
+
+当前视频的实际情况：
+
+    合成画面宽度：1280
+    画面高度：480
+    左右每路：640 x 480
+    帧率：60 FPS
+    实际可解码帧数：1202
+
+注意：该视频容器曾报告 1402 帧，但实际只能解码 1202 帧。
+处理时以能够实际读取的帧数为准。
+
+
+四、检查棋盘格标定
+------------------
+
+标定设置：
+
+    checkerboard_rows: 8
+    checkerboard_columns: 6
+
+OpenCV 的 patternSize 参数顺序是 (columns, rows)，因此应为：
+
+    patternSize = (6, 8)
+
+验证 640x480 双目标定：
+
+    python validate_stereo_calibration.py \
+      --frames-dir data/640x480/frames_pair \
+      --calibration data/640x480/stereo_calibration_640x480.yaml \
+      --cols 6 \
+      --rows 8
+
+当前验证结果：
+
+    检测成功：10/10 对棋盘格图像
+    中位极线误差：约 0.090 px
+    平均极线误差：约 0.113 px
+    95% 极线误差：约 0.266 px
+
+这说明标定参数对标定图片是有效的。
+
+
+五、从双目视频提取 COCO17 二维关键点
+--------------------------------------
+
+脚本：
+
+    yolo_pose_inference.py
+
+功能：
+
+    1. 读取左右合成视频。
+    2. 按视频宽度一半切分左右画面。
+    3. 将每个画面逆时针旋转 90°，送入 YOLO-Pose。
+    4. 每个视角选择检测框置信度最高的人。
+    5. 将 COCO17 坐标反变换回原始 640x480 面板坐标。
+    6. 保存关键点、置信度、原视频帧编号和预览视频。
+
+如果机器可以一次处理完整视频，运行：
+
+    python yolo_pose_inference.py \
+      --video "data/640x480/视频_20s-40s.mp4" \
+      --output-dir data/640x480/yolo_pose_20s_40s_full \
+      --model yolo26n-pose.pt \
+      --device cpu
+
+若使用 NVIDIA GPU，将设备参数改为：
+
+    --device 0
+
+输出文件：
+
+    data/640x480/yolo_pose_20s_40s_full/keypoints_2d.npy
+        shape = (1202, 2, 17, 2)
+
+    data/640x480/yolo_pose_20s_40s_full/confidences.npy
+        shape = (1202, 2, 17)
+
+    data/640x480/yolo_pose_20s_40s_full/source_frame_indices.npy
+        shape = (1202,)
+
+    data/640x480/yolo_pose_20s_40s_full/stereo_pose_preview.mp4
+
+其中相机维度暂时仍按视频画面顺序保存：
+
+    keypoints_2d[:, 0] = 视频左半屏
+    keypoints_2d[:, 1] = 视频右半屏
+
+
+六、推理时间过长时采用分段处理（可选）
+--------------------------------------
+
+示例：处理第 0 到 149 帧：
+
+    python yolo_pose_inference.py \
+      --video "data/640x480/视频_20s-40s.mp4" \
+      --output-dir data/640x480/yolo_pose_20s_40s_chunks/0000_0150 \
+      --model yolo26n-pose.pt \
+      --device cpu \
+      --start-frame 0 \
+      --end-frame 150
+
+后续分段依次使用：
+
+    150-300
+    300-450
+    450-600
+    ...
+
+全部分段完成后合并：
+
+    python merge_pose_chunks.py \
+      --chunks-dir data/640x480/yolo_pose_20s_40s_chunks \
+      --output-dir data/640x480/yolo_pose_20s_40s_full
+
+合并脚本会检查原视频帧编号是否重复或乱序。
+
+
+七、确认视频左右画面与标定相机编号
+----------------------------------
+
+最初直接按照以下关系计算：
+
+    视频左半屏 -> camera0
+    视频右半屏 -> camera1
+
+人体关键点中位极线误差约为：
+
+    51.476 px
+
+交换视频左右画面与标定相机的对应关系后：
+
+    视频右半屏 -> camera0
+    视频左半屏 -> camera1
+
+中位极线误差下降为：
+
+    约 4.056 px
+
+因此后续骨长估计和 3D 计算都必须添加：
+
+    --swap-cameras
+
+注意：不要通过给左右视频增加几百帧偏移来解决这个问题。
+此前较大的“最佳偏移”来自不同姿态的偶然匹配，并不是真实同步延迟。
+
+
+八、人工实测 COCO17 骨长
+------------------------
+
+人工测量单位为 cm，并与双目标定棋盘格尺寸单位一致。
+
+骨长文件：
+
+    data/bone_lengths/coco17/my_measured_bone_lengths_cm.npy
+
+形状：
+
+    (16, 1)
+
+内容顺序：
+
+    b0   Nose-LEye              4.5
+    b1   Nose-REye              4.5
+    b2   LEye-LEar              6.0
+    b3   REye-REar              6.0
+    b4   Nose-LShoulder        24.0
+    b5   Nose-RShoulder        24.0
+    b6   LShoulder-LElbow      28.0
+    b7   RShoulder-RElbow      28.0
+    b8   LElbow-LWrist         27.0
+    b9   RElbow-RWrist         27.0
+    b10  LShoulder-LHip        42.0
+    b11  RShoulder-RHip        42.0
+    b12  LHip-LKnee            47.0
+    b13  RHip-RKnee            47.0
+    b14  LKnee-LAnkle          44.0
+    b15  RKnee-RAnkle          44.0
+
+检查文件：
+
+    python -c "import numpy as np; a=np.load('data/bone_lengths/coco17/my_measured_bone_lengths_cm.npy'); print(a.shape); print(a)"
+
+应输出：
+
+    (16, 1)
+
+
+九、可选：交换相机后重新估计视频骨长
+------------------------------------
+
+人工实测骨长应作为最终 3D 的首选。若要观察视频估计结果，可运行：
+
+    python estimate_coco17_bone_lengths.py \
+      --data-dir data/640x480/yolo_pose_20s_40s_full \
+      --calibration data/640x480/stereo_calibration_640x480.yaml \
+      --output data/640x480/coco17_bone_lengths_20s_40s_swapped.npy \
+      --min-confidence 0.4 \
+      --max-samples 100 \
+      --symmetric-reducer max \
+      --swap-cameras
+
+注意：该视频只有 29 帧满足“两个视角全部 17 个关节置信度 >= 0.4”。
+
+
+十、使用实测骨长计算三维姿态
+----------------------------
+
+运行：
+
+    python stereo_pose3d.py \
+      --data-dir data/640x480/yolo_pose_20s_40s_full \
+      --calibration data/640x480/stereo_calibration_640x480.yaml \
+      --bone-lengths data/bone_lengths/coco17/my_measured_bone_lengths_cm.npy \
+      --output-dir data/640x480/pose3d_measured_swapped \
+      --method ST \
+      --n-steps 3 \
+      --min-confidence 0.4 \
+      --swap-cameras
+
+当前运行结果：
+
+    输入帧：1202
+    候选帧：29
+    成功生成 3D：29
+    失败：0
+
+输出文件：
+
+    pose3d.npy
+        shape = (1202, 17, 3)
+        有效帧为 3D 坐标，无效帧填充 NaN。
+
+    valid_pose3d_mask.npy
+        shape = (1202,)
+        True 表示对应 pose3d 帧有效。
+
+    source_frame_indices.npy
+        保存与原视频的帧号关系。
+
+    projections.npy
+        shape = (2, 3, 4)
+
+    bone_lengths.npy
+        本次 3D 使用的实测骨长副本。
+
+    failed_candidate_indices.npy
+        进入计算但矩阵求解失败的帧索引。
+
+查看有效帧编号：
+
+    python -c "import numpy as np; m=np.load('data/640x480/pose3d_measured_swapped/valid_pose3d_mask.npy'); print(np.where(m)[0])"
+
+当前有效帧编号：
+
+    302, 303, 304, 313, 334, 335,
+    339, 340, 341, 342, 343, 344, 345, 346, 347, 348,
+    349, 350, 351, 352, 353, 354, 355, 356, 357, 358,
+    359, 360, 361
+
+
+十一、保存每个 3D 对应的 2D 图像帧
+------------------------------------
+
+运行：
+
+    python export_pose3d_2d_frames.py \
+      --video "data/640x480/视频_20s-40s.mp4" \
+      --data-dir data/640x480/yolo_pose_20s_40s_full \
+      --pose3d-dir data/640x480/pose3d_measured_swapped \
+      --keypoint-confidence 0.25
+
+输出：
+
+    data/640x480/pose3d_measured_swapped/frames_2d_raw/
+        保存原始左右合成图像。
+
+    data/640x480/pose3d_measured_swapped/frames_2d_overlay/
+        保存叠加 COCO17 点号与骨架的图像。
+
+命名对应关系示例：
+
+    frames_2d_raw/frame_000341.png
+    frames_2d_overlay/frame_000341.png
+    pose3d.npy[341]
+
+三者对应同一个原视频帧。
+
+
+十二、逐帧查看竖直显示的 3D
+----------------------------
+
+因为相机顺时针旋转安装，原始 camera0 坐标中的人体上下方向不是绘图 Z 轴。
+可视化时使用 --upright，将显示坐标变换为：
+
+    (X_display, Y_display, Z_display)
+        = (Y_camera, Z_camera, X_camera)
+
+该变换只用于显示，不修改 pose3d.npy。
+
+逐个浏览有效帧：
+
+    python visualize_pose.py \
+      --experiment-dir data/640x480/pose3d_measured_swapped \
+      --skeleton coco17 \
+      --upright \
+      --browse
+
+按键：
+
+    右方向键 / D / 空格：下一有效帧
+    左方向键 / A：       上一有效帧
+    Home：               第一有效帧
+    End：                最后一有效帧
+
+保存指定帧，例如第 341 帧：
+
+    python visualize_pose.py \
+      --experiment-dir data/640x480/pose3d_measured_swapped \
+      --skeleton coco17 \
+      --frame 341 \
+      --upright \
+      --output data/640x480/pose3d_measured_swapped/pose3d_frame341_upright.png
+
+
+十三、当前 3D 质量分析
+---------------------
+
+交换相机前，第 341 帧重投影误差中位数：
+
+    约 27.38 px
+
+交换相机后，第 341 帧重投影误差中位数：
+
+    约 6.80 px
+
+全部 29 帧统计：
+
+    重投影误差中位数：8.50 px
+    重投影误差平均值：14.54 px
+
+其中 349、350、351 帧不稳定，第 351 帧出现严重数值异常。
+
+建议的质量筛选条件：
+
+    1. 所有关节深度 Z > 0。
+    2. 单帧重投影误差中位数 < 15 px。
+    3. 单帧骨长平均绝对误差 < 5 cm。
+
+按上述条件，当前可保留约 26 帧，建议剔除：
+
+    349, 350, 351
+
+剔除异常帧后：
+
+    重投影误差中位数：约 7.87 px
+    骨长平均绝对误差：约 1.36 cm
+
+
+十四、常见问题
+--------------
+
+1. 3D 人物横着显示
+
+    原因：相机坐标系的 Z 是深度，不是重力向上；相机还旋转安装。
+    处理：可视化命令添加 --upright。
+
+2. 3D 骨架严重扭曲
+
+    首先确认命令包含 --swap-cameras。
+    不交换时人体中位极线误差约 51 px，3D 会被明显拉歪。
+
+3. 只有少量有效 3D 帧
+
+    当前规则要求两个视角全部 17 个关节置信度 >= 0.4。
+    可以尝试降低为：
+
+        --min-confidence 0.25
+
+    但降低阈值会增加错误关键点和不稳定 3D 的风险。
+
+4. pose3d.npy 中存在 NaN
+
+    这是预期行为。未满足置信度条件的帧保留原数组位置并填充 NaN。
+    使用 valid_pose3d_mask.npy 判断有效帧。
+
+5. 棋盘格误差很小，但人体误差曾经很大
+
+    原因不是 rows/columns 设置，而是合成视频左右半屏与标定 camera0/1
+    编号相反。添加 --swap-cameras 后误差已经明显降低。
+
+6. 骨长正确但关节方向仍可能错误
+
+    骨长只约束关节间距离，不能单独修复错误射线、错误深度或求解器异常。
+    必须同时检查重投影误差、正深度和时间连续性。
+
+
+十五、一套最简复现命令
+----------------------
+
+如果 2D YOLO 数组已经生成，只需依次运行：
+
+    cd /home/robo/Code/structural-triangulation
+    conda activate structural
+
+    python stereo_pose3d.py \
+      --data-dir data/640x480/yolo_pose_20s_40s_full \
+      --calibration data/640x480/stereo_calibration_640x480.yaml \
+      --bone-lengths data/bone_lengths/coco17/my_measured_bone_lengths_cm.npy \
+      --output-dir data/640x480/pose3d_measured_swapped \
+      --method ST \
+      --n-steps 3 \
+      --min-confidence 0.4 \
+      --swap-cameras
+
+    python export_pose3d_2d_frames.py \
+      --video "data/640x480/视频_20s-40s.mp4" \
+      --data-dir data/640x480/yolo_pose_20s_40s_full \
+      --pose3d-dir data/640x480/pose3d_measured_swapped \
+      --keypoint-confidence 0.25
+
+    python visualize_pose.py \
+      --experiment-dir data/640x480/pose3d_measured_swapped \
+      --skeleton coco17 \
+      --upright \
+      --browse
+
+
+十六、关键脚本清单
+------------------
+
+    yolo_pose_inference.py
+        从双目合成视频提取 COCO17 二维关键点。
+
+    merge_pose_chunks.py
+        合并分段 YOLO 推理结果。
+
+    validate_stereo_calibration.py
+        使用棋盘格图片验证双目标定极线误差。
+
+    align_stereo_frames.py
+        搜索左右关键点的时间偏移；不要把偶然的远距离最优值当作真实延迟。
+
+    estimate_coco17_bone_lengths.py
+        从双目关键点估计 COCO17 骨长，支持 --swap-cameras。
+
+    stereo_pose3d.py
+        加载双目关键点、标定和骨长，调用 Structural Triangulation。
+
+    export_pose3d_2d_frames.py
+        保存每个有效 3D 对应的原始和关键点叠加 2D 帧。
+
+    visualize_pose.py
+        显示单帧或交互浏览 3D，COCO17 使用 --skeleton coco17。
+

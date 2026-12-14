@@ -136,6 +136,7 @@ def test():
 
     if not os.path.exists(os.path.join(config.test.out_dir, exp_name)):
         os.makedirs(os.path.join(config.test.out_dir, exp_name))
+    np.save(os.path.join(config.test.out_dir, exp_name, "pose3d.npy"), Pose3D)
     with open(os.path.join(config.test.out_dir, exp_name, "config.yaml"), "w", encoding="utf-8") as f:
         yaml.dump(dict_cvt(config), f)
     with open(os.path.join(config.test.out_dir, exp_name, "result.yaml"), "w", encoding="utf-8") as f:

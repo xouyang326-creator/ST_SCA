@@ -1,0 +1,216 @@
+COCO17 三维坐标转换为 SMPL 参数：项目实操流程
+=============================================
+
+本文对应当前项目脚本及 data/640x480/pipeline_result_swapped 的实例。
+入口是已经求出的 COCO17 三维点；不需要重新运行 YOLO 或双目三角化。
+所有命令均在 /home/robo/Code/structural-triangulation 下执行。
+
+一、流程总览
+------------
+pose3d.npy（每帧 17×3，厘米，标定 camera0 坐标）
+  -> coco17_to_hybrik.py：规则补全为 HybrIK 29 点、转为米、减去骨盆位置
+  -> hybrik_input.npz：29 点根相对骨架 + 原相机坐标中的骨盆平移
+  -> fit_coco17_to_smpl.py：HybrIK SMPL IK，生成逐帧旋转初值
+  -> smpl_params_ik_pelvis_aligned.npz：按 COCO 左右髋中点校正根平移
+  -> fit_smpl_sequence.py：共享 betas，逐帧优化旋转和平移
+  -> smpl_params_sequence_fit_100.npz：最终轴角 pose、betas、transl
+  -> visualize_smpl_ik.py / validate_smpl_ik.py：逐帧叠加和定量验证
+
+这里的 HybrIK 只使用 SMPL IK 层。完整的 29 个点不是 HybrIK RGB 网络预测的：
+COCO17 中不存在的脊柱、颈、锁骨、头、手部末端和脚尖由几何规则生成。
+这些补出的点用于 IK 初始化，不作为序列拟合的真实观测。
+
+二、输入和环境
+--------------
+示例输入目录：data/640x480/pipeline_result_swapped/pose3d
+  pose3d.npy                形状 (T,17,3)，三角化 COCO17 点；本例单位是厘米
+  valid_pose3d_mask.npy     形状 (T,)，标记三维点有效的帧
+  source_frame_indices.npy 原始视频帧索引；若要回到原视频时间轴，请查此数组
+
+本例 T=1202，当前有效 3D 帧为 30 帧；无效帧的三维值含 NaN。
+这里的“30 帧”是本次数据的结果，不是脚本固定上限。输入变化后会自动变化。
+重要：--input-units 必须与 pose3d.npy 的实际单位一致。若新数据已是米，
+应改用 --input-units meters，不能再次乘 0.01。
+
+运行前：
+  conda activate structural
+  cd ~/Code/structural-triangulation
+
+必须能加载 PyTorch、HybrIK 的 SMPL 层及其依赖，并有这两个本地模型文件：
+  third_party/HybrIK/model_files/basicModel_neutral_lbs_10_207_0_v1.0.0.pkl
+  third_party/HybrIK/model_files/J_regressor_h36m.npy
+这里不需要 HybrIK RGB 网络权重。可用 python -c "import torch; print(torch.cuda.is_available())"
+确认当前 Python 环境是否识别 CUDA。本机 structural 环境已验证可用 RTX 4070。
+
+
+首次在新机器上准备环境（当前机器已经做过，不必重复安装）：
+  conda activate structural
+  cd ~/Code/structural-triangulation
+  python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
+
+1) HybrIK 源码。third_party/HybrIK 已存在时跳过 clone：
+   git clone https://github.com/jeffffffli/HybrIK.git third_party/HybrIK
+   python -m pip install --no-deps -e third_party/HybrIK
+   -e 表示可编辑安装，源码仍在项目的 third_party/HybrIK 目录；--no-deps
+   避免 HybrIK 的完整依赖清单改动已有的 PyTorch/YOLO 环境。本项目脚本
+   只加载 HybrIK 的 SMPL.py、lbs.py，不运行其 RGB 网络。
+
+2) 在 structural 中补装依赖与下载工具：
+   python -m pip install chumpy gdown
+   chumpy 用于加载旧版 SMPL 模型 pickle；gdown 仅用于下载资源，推理时
+   不需要运行它。此流程绕开了 HybrIK 的 SMPL-X 导入，不必安装 pytorch3d。
+
+3) 模型文件。按 SMPL 许可从 HybrIK 项目提供的 model files 下载渠道获取，
+   解压后确认以下文件直接位于 third_party/HybrIK/model_files/：
+   basicModel_neutral_lbs_10_207_0_v1.0.0.pkl
+   J_regressor_h36m.npy
+   它们是数据文件，不会由 pip install chumpy/gdown 自动生成。不同压缩包
+   解压后可能多一层目录；请以文件的最终路径为准，不要提交模型文件到 Git。
+   当前机器上这两个文件已经存在。若放在其他位置，运行脚本时可用
+   --model-path、--h36m-jregressor 指定路径。
+
+4) 检查安装：
+   python -c "import torch, chumpy, gdown; print(torch.cuda.is_available())"
+   ls -lh third_party/HybrIK/model_files/basicModel_neutral_lbs_10_207_0_v1.0.0.pkl \
+     third_party/HybrIK/model_files/J_regressor_h36m.npy
+
+当前机器的 PyTorch 2.4.1+cu121 原本就在 structural 环境中，安装上述内容时
+没有另建 Conda 环境或重装 PyTorch。换机器应根据当地 GPU/驱动单独选 PyTorch。
+
+三、步骤 1：COCO17 变为 HybrIK 29 点
+-----------------------------------
+python coco17_to_hybrik.py --pose3d-dir data/640x480/pipeline_result_RealAction/pose3d --output data/640x480/pipeline_result_RealAction/pose3d/hybrik_input.npz --input-units centimeters
+
+脚本 coco17_to_hybrik.py 中的映射规则：
+  左右髋、膝、踝、肩、肘、腕：直接复制 COCO17 的对应关节。
+  pelvis = (左髋 + 右髋) / 2；neck = (左肩 + 右肩) / 2。
+  spine1/2/3 在 pelvis 与 neck 之间按 25%/50%/75% 插值。
+  collar 在 neck 与左右肩之间插值。
+  手部末端、脚部末端按最后一节肢体的方向外推；nose 仅作为头部弱估计。
+
+输出 hybrik_input.npz 的主要字段：
+  skeleton_world  (T,29,3)：29 点的相机坐标，单位米。
+  pose_skeleton   (T,29,3)：29 点减去该帧 pelvis，IK 使用的根相对坐标，单位米。
+  transl         (T,3)：原 COCO 左右髋中点的相机坐标，单位米。
+  valid_mask     (T,)：有效帧掩码。
+  coordinate_system='camera0'，units='meters'。
+
+四、步骤 2：HybrIK IK 初值与骨盆平移对齐
+---------------------------------------
+python fit_coco17_to_smpl.py --input data/640x480/pipeline_result_RealAction/pose3d/hybrik_input.npz --output data/640x480/pipeline_result_RealAction/pose3d/smpl_params_ik_pelvis_aligned.npz --device cuda:0 --batch-size 32 --align-pelvis-translation
+
+IK 输入是根相对的 29 点骨架。当前脚本用 neutral SMPL、betas=0，
+每根骨骼的 phis=(1,0)，即零 twist。SMPL_layer.hybrik() 返回 24 个关节旋转矩阵，
+脚本转成轴角，分别保存根关节的 global_orient 与其余 23 关节的 body_pose。
+
+--align-pelvis-translation 会计算：
+  correction = 三角化 COCO 左右髋中点 - SMPL 前向所得 pelvis 位置
+  保存的 transl = 原 transl + correction
+它只平移整个人体，不改变关节姿态。此步骤的 correction 同时写入
+pelvis_translation_correction，可检查每帧校正量。
+
+本流程不要加 --upright-input。拟合、验证和标定矩阵都使用原 camera0 坐标；
+想让窗口里的人“站正”，只在可视化命令中加 --upright。
+
+五、步骤 3：共享体型 + 逐帧姿态优化
+---------------------------------
+python fit_smpl_sequence.py --smpl-params data/640x480/pipeline_result_RealAction/pose3d/smpl_params_ik_pelvis_aligned.npz --pose3d-dir data/640x480/pipeline_result_RealAction/pose3d --output data/640x480/pipeline_result_RealAction/pose3d/smpl_params_sequence_fit_100.npz --device cuda:0 --iterations 100 --learning-rate 0.03
+
+fit_smpl_sequence.py 把全部有效帧一次放入 GPU；--iterations 100 表示对同一批有效帧
+优化 100 步，不是一次处理 100 帧。本例 30 个有效帧一起进入每一步优化。
+
+可优化变量：
+  betas：一组长度 10 的体型参数，在全部有效帧之间共享。
+  global_orient：每帧根旋转，3 维轴角。
+  body_pose：每帧其余 23 个关节的局部旋转，69 维轴角。
+  transl：每帧整体平移，3 维，单位米。
+
+数据损失只比较 12 个明确可对应的观测关节：左右髋、膝、踝、肩、肘、腕。
+比较的是 SMPL forward 算出的关节和原始 COCO17 三维点，使用 Smooth L1
+（Huber，默认转折值 0.05 米）。其余项约束 pose 不离 IK 初值太远、transl
+不离初值太远、betas 不过大，并对相邻有效帧的 body_pose 和 transl 做平滑。
+只有原数组索引相差 1 的两帧才计算相邻帧平滑；跨无效帧的间断不会被强行拉平。
+
+如果对速度更敏感，可用另一输出文件比较较少迭代的方案，例如：
+python fit_smpl_sequence.py \
+  --smpl-params data/640x480/pipeline_result_swapped/pose3d/smpl_params_ik_pelvis_aligned.npz \
+  --pose3d-dir data/640x480/pipeline_result_swapped/pose3d \
+  --output data/640x480/pipeline_result_swapped/pose3d/smpl_params_sequence_fit_30.npz \
+  --device cuda:0 \
+  --iterations 30 \
+  --learning-rate 0.05
+
+不能只凭迭代数判断是否足够：应对 30 步和 100 步结果分别运行第六节的验证，
+比较精度与耗时。本例的 100 步运行输出为 0.538 s，观测关节平均三维误差
+从 114.19 mm 降至 15.45 mm。Elapsed 是优化段计时，不等于整个进程、
+YOLO、三角化和可视化的总耗时。
+
+六、步骤 4：逐帧可视化和定量验证
+--------------------------------
+弹出逐帧窗口，同轴叠加两套三维关节：橙色为 SMPL，蓝色为三角化 COCO17。
+python visualize_smpl_ik.py --smpl-params data/640x480/pipeline_result_RealAction/pose3d/smpl_params_sequence_fit_100.npz --pose3d-dir data/640x480/pipeline_result_RealAction/pose3d --device cuda:0 --batch-size 32 --browse --upright
+
+窗口中 Right / D / Space 下一帧；Left / A 上一帧；Home / End 跳到首末有效帧。
+--upright 只把两套关节的显示坐标从 (X,Y,Z) 变为 (Y,Z,X)，不修改输出 NPZ。
+
+定量验证命令：
+python validate_smpl_ik.py --smpl-params data/640x480/pipeline_result_RealAction/pose3d/smpl_params_sequence_fit_100.npz --pose3d-dir data/640x480/pipeline_result_RealAction/pose3d --pose2d-dir data/640x480/pipeline_result_RealAction/pose2d --calibration data/640x480/stereo_calibration_640x480.yaml --output-dir data/640x480/pipeline_result_RealAction/pose3d/smpl_validation_sequence_fit_100 --device cuda:0 --batch-size 32 --swap-cameras
+
+此数据的管线三角化时交换了原视频的左右画面，验证时也要加 --swap-cameras。
+它只改变验证中存储的两路 2D 点对应哪台标定相机，不改变 3D/SMPL 坐标。
+
+报告 validation_report.json 包含：
+  mean_joint_error_mm / median_joint_error_mm：12 个对应关节的三维距离统计。
+  mean_reprojection_error_px / median_reprojection_error_px：把 SMPL 关节按双目
+    标定投到左右图，与 YOLO 2D 点比较得到的像素距离统计。
+  per_joint_mean_error_mm：各对应关节跨有效帧的平均三维误差。
+
+本例 100 步序列拟合的实测结果：有效 30/1202 帧；平均 3D 误差 15.45 mm，
+中位 3D 误差 13.29 mm；平均重投影 6.86 px，中位重投影 6.46 px。
+这些是对当前三角化/YOLO 观测的拟合一致性，不等于真实人体关节的绝对精度。
+标定 YAML 中记录的 50.095 px 是历史 usage_status 字段，不能当成本次验证结果。
+
+七、最终 NPZ 如何读取
+--------------------
+主要字段：
+  global_orient  (T,3)：SMPL 根节点的全局轴角旋转，单位弧度。
+  body_pose      (T,69)：其余 23 个 SMPL 关节的局部轴角旋转，单位弧度。
+  betas          (10,)：整批有效帧共享的体型参数，无单位。
+  transl         (T,3)：每帧相机 camera0 坐标中的全局平移，单位米。
+  valid_mask     (T,)：有效帧标记；无效帧的 pose 含 NaN，使用前务必筛选。
+  coordinate_system='camera0'，units='meters'。
+
+注意：SMPL 的完整 pose 一帧共 72 维 = global_orient 3 维 + body_pose 69 维。
+读取示例：
+  import numpy as np
+  path = 'data/640x480/pipeline_result_swapped/pose3d/smpl_params_sequence_fit_100.npz'
+  d = np.load(path)
+  mask = d['valid_mask'].astype(bool)
+  pose72 = np.concatenate([d['global_orient'], d['body_pose']], axis=1)
+  pose72_valid = pose72[mask]   # 本例形状 (30,72)
+  transl_valid = d['transl'][mask]
+  betas = d['betas']
+  frame_indices = np.flatnonzero(mask)  # 对应 pose3d.npy 的数组行号
+
+特别注意：fit_smpl_sequence.py 当前从 IK 文件复制附加字段；
+rotation_matrices 没有随着优化后的轴角重新计算，不能把它当作最终旋转矩阵。
+pelvis_translation_correction 也只记录 IK 阶段的平移校正，不包含序列拟合后来
+对 transl 做的更新。若需要最终旋转矩阵或网格，应由最终轴角、betas、transl
+重新运行 SMPL forward；不要读取初值阶段的附加矩阵或顶点。
+
+八、常见问题与范围
+------------------
+1. SMPL 和 COCO 看起来整体错开：检查是否使用骨盆对齐版 IK 作为拟合初值，
+   且两者都在 camera0 坐标系。投影验证应使用未加 --upright-input 的结果。
+2. 人物显示倒着：可视化时加 --upright；不要为了显示改变拟合坐标系。
+3. 肩、髋与 COCO 不完全重合：COCO 标注点和 SMPL 模型关节定义并非完全一致，
+   加上共享体型、姿态先验和鲁棒损失，并不要求每一点误差为零。
+4. 脚尖、手指、头部异常：COCO17 无法直接约束这些部位；仅凭 17 点不能唯一
+   确定全部 SMPL 旋转，尤其绕骨轴的 twist。
+5. 只有 30 帧输出：当前 pose3d.npy 仅有 30 帧有效，脚本按 valid_mask 拟合；
+   不会凭空为无效帧生成可靠 SMPL pose。
+6. 脚本输出只是有骨架约束的 SMPL 参数；要判断原视频中的真实视觉质量，还需
+   逐帧查看叠加、投影和人体朝向。当前优化没有直接把 2D 重投影写入损失。
+
+相关代码：coco17_to_hybrik.py、fit_coco17_to_smpl.py、fit_smpl_sequence.py、
+          visualize_smpl_ik.py、validate_smpl_ik.py。

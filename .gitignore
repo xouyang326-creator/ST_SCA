@@ -13,3 +13,6 @@ data/**
 vir_result/**
 
 log/**
+
+# External dependency checkout and local model assets
+third_party/

@@ -160,6 +160,37 @@ def create_human_tree(data_type="human36m"):
         human_tree.left_bones = [3, 4, 5, 13, 14, 15]
         human_tree.right_bones = [2, 1, 6, 12, 11, 10]
         human_tree.middle_bones = [7, 8, 9]
+    elif data_type == "coco17":
+        # COCO keypoint order is kept unchanged:
+        # Nose, LEye, REye, LEar, REar, LShoulder, RShoulder,
+        # LElbow, RElbow, LWrist, RWrist, LHip, RHip, LKnee,
+        # RKnee, LAnkle, RAnkle.
+        #
+        # A tree is required by Structural Triangulation. COCO's skeleton is
+        # not itself a rooted tree, so this is a fixed spanning tree that uses
+        # only native COCO joints and introduces no virtual joints.
+        human_tree = DictTree(17, {"name":"Nose", "index":0})
+        human_tree.create_node("LEye", 1, parent=0)
+        human_tree.create_node("REye", 2, parent=0)
+        human_tree.create_node("LEar", 3, parent=1)
+        human_tree.create_node("REar", 4, parent=2)
+        human_tree.create_node("LShoulder", 5, parent=0)
+        human_tree.create_node("RShoulder", 6, parent=0)
+        human_tree.create_node("LElbow", 7, parent=5)
+        human_tree.create_node("RElbow", 8, parent=6)
+        human_tree.create_node("LWrist", 9, parent=7)
+        human_tree.create_node("RWrist", 10, parent=8)
+        human_tree.create_node("LHip", 11, parent=5)
+        human_tree.create_node("RHip", 12, parent=6)
+        human_tree.create_node("LKnee", 13, parent=11)
+        human_tree.create_node("RKnee", 14, parent=12)
+        human_tree.create_node("LAnkle", 15, parent=13)
+        human_tree.create_node("RAnkle", 16, parent=14)
+        human_tree.left_bones = [1, 3, 5, 7, 9, 11, 13, 15]
+        human_tree.right_bones = [2, 4, 6, 8, 10, 12, 14, 16]
+        human_tree.middle_bones = []
+    else:
+        raise ValueError(f"Unsupported human tree data type: {data_type}")
     human_tree.get_conv_mat()
 
     return human_tree

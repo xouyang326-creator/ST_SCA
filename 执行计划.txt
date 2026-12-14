@@ -1,0 +1,78 @@
+Structural Triangulation 复现实验执行计划
+
+目标
+复现 README.md 中 Human3.6M 公开数据集上的 Structural Triangulation（ST）实验，并可选运行合成数据实验。
+
+1. 环境准备
+[ ] 确认已进入项目根目录：structural-triangulation
+[ ] 创建并启用 Python 3.6+ 环境（推荐使用 Python 3.10）
+[ ] 安装项目依赖：
+    pip install -r requirements.txt
+[ ] 如需 GPU 加速，按 PyTorch 官方安装说明安装与 CUDA 匹配的 PyTorch，并确认：
+    python -c "import torch; print(torch.cuda.is_available())"
+
+2. Human3.6M 数据准备（已完成）
+[x] 从 README 中提供的 Google Drive 链接下载 detected_data.pkl。
+[x] 创建 data 目录，并将文件放到如下位置：
+    data/detected_data.pkl
+[x] 检查文件存在：
+    ls -lh data/detected_data.pkl
+
+3. 生成测试受试者骨长（已完成）
+[x] 执行：
+    python get_bone_lengths.py
+[x] 确认生成以下文件：
+    data/bone_lengths/h36m/S9_bl_gt.npy
+    data/bone_lengths/h36m/S11_bl_gt.npy
+    data/bone_lengths/h36m/S9_bl_estimated.npy
+    data/bone_lengths/h36m/S11_bl_estimated.npy
+
+4. 运行 Human3.6M 主实验（已完成：CPU）
+[x] 确认 configs/h36m_config.yaml 中：
+    test.method: ST
+    test.n_steps: 3
+[x] 使用 CPU 运行：
+    python test.py --cfg configs/h36m_config.yaml
+[ ] 或使用 GPU 批处理（仅支持 ST；当前环境未检测到 CUDA，未执行）：
+    python test.py --cfg configs/h36m_config.yaml --cuda --batch-size 4
+[x] 记录输出目录 log/h36m_ST_20260902_111053/。
+[x] 查看结果：
+    cat log/h36m_ST_*/result.yaml
+
+5. 验收结果
+[ ] result.yaml 已生成。
+[ ] 检查其中的 Relative MPJPE、Absolute MPJPE、推理耗时及骨长指标。
+[ ] 保存本次使用的 config.yaml 与 result.yaml，便于与论文结果或后续实验比较。
+
+6. 可选：比较不同方法
+[ ] 在 configs/h36m_config.yaml 中将 test.method 改为 LEM、LS 或 Lagrangian。
+[ ] 对每种方法分别运行第 4 步命令。
+[ ] 注意：--cuda 仅能用于 method: ST。
+
+7. 可选：运行合成数据实验
+[ ] 确保第 2、3 步数据和骨长文件已就绪。
+[ ] 按需修改 configs/virtual_config.yaml 的 n_cams（相机数）与 n_sigmas（2D 噪声）。
+[ ] 运行：
+    python virtual_test.py --cfg configs/virtual_config.yaml
+[ ] 检查 log 目录中的输出结果。
+
+8. 可视化计算出的 3D 姿态（已加入项目）
+[x] test.py 会在每次 Human3.6M 实验结果目录中导出：
+    pose3d.npy
+[x] 使用 visualize_pose.py 可绘制指定帧的 17 个 3D 关节与骨架。
+[ ] 运行主实验后，选择对应的结果目录，例如：
+    log/h36m_ST_20260902_171912
+[ ] 交互式查看第 0 帧：
+    python visualize_pose.py --experiment-dir log/h36m_ST_20260902_171912 --frame 0
+[ ] 无图形界面时，将第 100 帧保存为图片：
+    python visualize_pose.py --experiment-dir log/h36m_ST_20260902_171912 --frame 100 --output pose_frame_100.png
+[x] 已验证示例输出：
+    log/h36m_ST_20260902_171912/pose3d.npy
+    log/h36m_ST_20260902_171912/pose_frame_0.png
+
+常见问题
+- 找不到 detected_data.pkl：确认文件名、位置和配置文件中的 file_paths.detected_data 一致。
+- 找不到骨长 .npy 文件：重新执行 python get_bone_lengths.py。
+- CUDA 不可用：先执行 CPU 版本，或重新安装与本机 CUDA 环境匹配的 PyTorch。
+- GPU 模式报方法不支持：将 configs/h36m_config.yaml 的 test.method 设为 ST。
+- 找不到 pose3d.npy：请先使用更新后的 test.py 重新运行主实验。

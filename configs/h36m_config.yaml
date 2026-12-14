@@ -48,7 +48,7 @@ test:
   # Lagrangian: Lagrangian Method;
   method: ST
   # The step number of Step constraint method / The max iteration of Lagrangian method
-  n_steps: 3
+  n_steps: 3 #3
 
   # Damaged means ground truth labels are shifted by a certain distance.
   with_damaged_actions: True

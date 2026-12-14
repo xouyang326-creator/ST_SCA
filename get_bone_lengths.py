@@ -8,16 +8,18 @@ from config import get_config
 from easydict import EasyDict as edict
 
 
-def bone_length_estimate(pts_2d, confs, human_tree, Projections, ORDER, samples=None):
+def bone_length_estimate(pts_2d, confs, human_tree, Projections, ORDER, samples=None,
+                         symmetric_reducer="mean"):
     """
-    Estimate the bone lengths by taking average over all symmetric bones
-    amoung all frames.
+    Estimate bone lengths over the selected frames, then make paired left and
+    right bones equal using either their mean or maximum.
     pts_2d: n_frames x n_cams x N_joints x 2
     confs:  n_frames x n_cams x N_joints
     human_tree: <DictTree> object, the tree representing human structure
     Projections: n_frames x n_cams x 3 x 4
     ORDER: the index list of all human joints where 0 represents the root.
     samples: the index list of all T-pose frames. If None, take only the first frame.
+    symmetric_reducer: ``mean`` (original behavior) or ``max``.
     """
     batch_size = pts_2d[0].shape[0]
     if samples is None:
@@ -73,9 +75,15 @@ def bone_length_estimate(pts_2d, confs, human_tree, Projections, ORDER, samples=
         L_mean += L0
 
     L_mean /= n_samples
+    if symmetric_reducer not in ("mean", "max"):
+        raise ValueError("symmetric_reducer must be 'mean' or 'max'.")
     for i in human_tree.left_bones:
         pair_idx = human_tree.right_bones[human_tree.left_bones.index(i)]
-        L_mean[i-1, 0] = L_mean[pair_idx-1, 0] = (L_mean[i-1, 0] + L_mean[pair_idx-1, 0])/2
+        if symmetric_reducer == "max":
+            symmetric_length = max(L_mean[i-1, 0], L_mean[pair_idx-1, 0])
+        else:
+            symmetric_length = (L_mean[i-1, 0] + L_mean[pair_idx-1, 0]) / 2
+        L_mean[i-1, 0] = L_mean[pair_idx-1, 0] = symmetric_length
     return L_mean
 
 
