@@ -12,6 +12,8 @@ import sys
 from types import ModuleType
 import argparse
 import json
+import copy
+import time
 import numpy as np
 import torch
 import torch.nn.functional as functional
@@ -21,6 +23,7 @@ def parse_args():
     parser.add_argument("--pose3d-dir", type=Path, default=Path("./pose3d"),
                         help="COCO17输入：pose3d.npy目录、在线pose_batches目录或单个批次.npz")
     parser.add_argument("--output-dir", type=Path, default=Path("./smpl_output"), help="输出目录")
+    parser.add_argument('--per-batch', action='store_true', help='逐个NPZ批次独立拟合并保存，优先使用manifest.jsonl清单')
     parser.add_argument("--mesh-from-params", type=Path,
                         help="直接从已有 SMPL 参数 .npz 导出 mesh，不重新运行 IK 或拟合")
     parser.add_argument("--hybrik-root", type=Path, default=Path("./third_party/HybrIK"), help="HybrIK 源码目录")
@@ -37,6 +40,10 @@ def parse_args():
     parser.add_argument('--spine-bend-limit-deg', type=float, default=45.0,
                         help='单节脊柱弯曲软阈值，单位度，不限制整条脊柱总弯曲')
     parser.add_argument("--device", default="auto", help="auto、cpu、cuda 或 cuda:0")
+    parser.add_argument('--cpu-threads', type=int, default=16,
+                        help='CPU模式下PyTorch计算线程数，默认16')
+    parser.add_argument('--full-mesh-fit', action='store_true',
+                        help='优化时使用原始完整网格前向计算，便于性能和结果对照')
     parser.add_argument("--batch-size", type=int, default=32, help="IK 和渲染计算的批大小")
     parser.add_argument("--fps", type=float, default=5.0, help="有效帧视频播放帧率")
     parser.add_argument("--display-upright", action="store_true", help="仅显示时将 (X,Y,Z) 换为 (Y,Z,X)")
@@ -318,11 +325,29 @@ def refine_sequence(layer, initial, poses, selected, device, args):
     optimizer = torch.optim.Adam((orient, pose, transl, betas), lr=args.learning_rate)
     coco_indices, smpl_indices = zip(*OBSERVED_JOINTS)
     target = torch.as_tensor(poses[selected][:, list(coco_indices)], device=device)
+    joint_only = not getattr(args, 'full_mesh_fit', False)
+    if joint_only:
+        # SMPL关节由体型决定的静止关节和逐关节刚体变换确定。
+        # 拟合损失只用关节，预先把6890个顶点的体型基投影到24个关节，
+        # 避免每次优化都计算姿态形变、蒙皮和完整网格。
+        lbs_module = sys.modules['_hybrik_smpl_direct.lbs']
+        with torch.no_grad():
+            base_joints = torch.einsum('jv,vc->jc', layer.J_regressor, layer.v_template)
+            shape_joints = torch.einsum('jv,vck->jck', layer.J_regressor, layer.shapedirs)
     capture_ids = getattr(args, 'capture_ids', np.arange(len(poses)))
     adjacent = torch.as_tensor(np.diff(capture_ids[selected]) == 1, device=device)
     has_adjacent = bool(adjacent.any())
 
     def predict():
+        if joint_only:
+            rest_joints = base_joints[None] + torch.einsum('k,jck->jc', betas, shape_joints)[None]
+            rest_joints = rest_joints.expand(len(selected), -1, -1)
+            full_pose = torch.cat((orient, pose), dim=1)
+            rotations = lbs_module.batch_rodrigues(full_pose.reshape(-1, 3),
+                dtype=layer.dtype).reshape(-1, 24, 3, 3)
+            joints, _ = lbs_module.batch_rigid_transform(rotations, rest_joints,
+                layer.parents[:24], dtype=layer.dtype)
+            return (joints + transl[:, None, :])[:, list(smpl_indices)]
         return layer(pose, betas[None].expand(len(selected), -1), orient,
                      transl=transl, return_verts=False).joints[:, list(smpl_indices)]
 
@@ -681,7 +706,49 @@ def validate_coco17_input(poses, mask, metadata):
     return poses, mask & np.isfinite(poses).all(axis=(1, 2)), metadata
 
 
-def main(args):
+def run_per_batch(args):
+    if args.mesh_from_params is not None:
+        raise ValueError('--per-batch不能与--mesh-from-params同时使用')
+    source = args.pose3d_dir
+    if source.is_file() and source.suffix == '.npz':
+        files = [source]
+    elif source.is_dir():
+        manifest = source / 'manifest.jsonl'
+        if manifest.is_file():
+            files = []
+            for line in manifest.read_text(encoding='utf-8').splitlines():
+                if not line.strip():
+                    continue
+                name = json.loads(line)['file']
+                if Path(name).name != name or not name.endswith('.npz'):
+                    raise ValueError(f'无效批次文件名: {name}')
+                files.append(source / name)
+        else:
+            files = sorted(source.glob('batch_*.npz'))
+    else:
+        files = []
+    if not files or len(set(files)) != len(files):
+        raise ValueError('没有可处理的NPZ批次，或清单中存在重复批次')
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    context = None
+    with (args.output_dir / 'batch_timings.jsonl').open('w', encoding='utf-8') as stream:
+        for path in files:
+            print(f'\n开始处理批次: {path.name}', flush=True)
+            batch_args = copy.copy(args)
+            batch_args.per_batch = False
+            batch_args.pose3d_dir = path
+            batch_args.output_dir = args.output_dir / path.stem
+            context, record = main(batch_args, context)
+            stream.write(json.dumps(dict(file=path.name, **record)) + '\n')
+            stream.flush()
+
+
+def main(args, context=None):
+    if getattr(args, 'per_batch', False):
+        return run_per_batch(args)
+    cpu_threads = getattr(args, 'cpu_threads', 16)
+    if cpu_threads < 1:
+        raise ValueError('CPU计算线程数必须为正数')
     spine_prior_config(args)
     if args.batch_size < 1:
         raise ValueError("批大小必须为正数。")
@@ -702,8 +769,14 @@ def main(args):
     valid &= np.isfinite(poses).all(axis=(1, 2))
     selected = np.flatnonzero(valid)
     if not len(selected):
-        raise ValueError("输入中没有有效帧。")
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(args.output_dir / 'valid_mask.npz', valid_mask=valid, **metadata)
+        print('此批次没有有效3D帧，跳过SMPL拟合。')
+        return context, dict(status='no_valid_3d', valid_frames=0)
     device = resolve_device(args.device)
+    if device.type == 'cpu' and torch.get_num_threads() != cpu_threads:
+        torch.set_num_threads(cpu_threads)
+        print(f'PyTorch CPU计算线程数: {torch.get_num_threads()}')
     initial_betas = np.zeros(10, dtype=np.float32)
     if getattr(args, 'init_betas', None) is not None:
         with np.load(args.init_betas, allow_pickle=False) as params:
@@ -712,11 +785,15 @@ def main(args):
             raise ValueError('初始 betas 必须是包含10个有限数值的一维数组。')
         print(f'初始体型来源: {args.init_betas}')
     args.initial_betas = torch.as_tensor(initial_betas, device=device)
-    layer_cls = load_hybrik_smpl_layer(args.hybrik_root)
-    layer = layer_cls(str(args.model_path), np.load(args.h36m_jregressor).astype(np.float32),
-                      gender="neutral").to(device).eval()
-    for parameter in layer.parameters():
-        parameter.requires_grad_(False)
+    if context is None:
+        layer_cls = load_hybrik_smpl_layer(args.hybrik_root)
+        layer = layer_cls(str(args.model_path), np.load(args.h36m_jregressor).astype(np.float32),
+                          gender="neutral").to(device).eval()
+        for parameter in layer.parameters():
+            parameter.requires_grad_(False)
+        context = layer
+    else:
+        layer = context
     args.output_dir.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(args.output_dir / "hybrik_input.npz", skeleton_world=world,
                         pose_skeleton=skeleton, transl=pelvis, valid_mask=valid,
@@ -724,10 +801,26 @@ def main(args):
                         coordinate_system="camera0", units="meters", input_scale=args.input_scale,
                         **metadata)
     print(f"设备: {device}，有效帧: {len(selected)}/{len(poses)}")
+    def clock():
+        if device.type == 'cuda':
+            torch.cuda.synchronize(device)
+        return time.perf_counter()
+
+    started = clock()
     initial = solve_ik(layer, skeleton, pelvis, selected, device, args)
+    ik_seconds = clock() - started
     save_parameters(args.output_dir / "smpl_params_ik.npz",
                     (*initial, args.initial_betas), valid, args, metadata=metadata)
+    started = clock()
     fitted, errors = refine_sequence(layer, initial, poses, selected, device, args)
+    optimize_seconds = clock() - started
+    record = dict(status='ok', device=str(device), valid_frames=len(selected),
+                  iterations=args.iterations, ik_seconds=ik_seconds,
+                  optimize_seconds=optimize_seconds,
+                  compute_seconds=ik_seconds + optimize_seconds)
+    print(f'HybrIK IK 耗时: {ik_seconds:.6f} s')
+    print(f'联合优化耗时（{args.iterations} 次迭代）: {optimize_seconds:.6f} s')
+    print(f'IK + 联合优化合计: {record["compute_seconds"]:.6f} s')
     save_parameters(args.output_dir / "smpl_params_fitted.npz", fitted, valid, args, errors,
                     metadata=metadata)
     if args.export_mesh != "none":
@@ -737,6 +830,7 @@ def main(args):
     if not args.skip_video:
         render_video(layer, fitted, poses, selected, args)
     print(f"完整流程完成: {args.output_dir.resolve()}")
+    return context, record
 
 
 if __name__ == "__main__":

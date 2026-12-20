@@ -16,3 +16,7 @@ log/**
 
 # External dependency checkout and local model assets
 third_party/
+
+# Generated benchmark outputs and portable archives
+test/smpl_per_batch_timing_retest/
+artifacts/
